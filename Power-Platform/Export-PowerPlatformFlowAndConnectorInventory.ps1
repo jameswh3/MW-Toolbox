@@ -1,4 +1,4 @@
-#Requires -Modules Microsoft.PowerApps.Administration.PowerShell
+#Requires -Modules Microsoft.PowerApps.Administration.PowerShell, Az.Accounts
 
 function Export-InventoryCsv {
 	param (
@@ -21,6 +21,16 @@ function Export-InventoryCsv {
 }
 
 function Export-PowerPlatformFlowAndConnectorInventory {
+	<#
+	.SYNOPSIS
+	Exports flow, connector, and flow/Power App/Copilot Studio connection-reference inventory.
+	.DESCRIPTION
+	Uses an authenticated Power Apps administrator session. Agent references also
+	require an Az.Accounts administrator session in the same tenant and
+	organization-wide Dataverse read access.
+	.PARAMETER FlowName
+	Limits the flows processed. Power App and agent references remain environment-wide.
+	#>
 	[CmdletBinding()]
 	param (
 		[Parameter(Mandatory)]
@@ -35,10 +45,129 @@ function Export-PowerPlatformFlowAndConnectorInventory {
 		[string[]]$FlowName
 	)
 
+	function Get-AgentConnectionReference {
+		$ErrorActionPreference = 'Stop'
+		$instanceUrl = $environment.Internal.properties.linkedEnvironmentMetadata.instanceUrl
+		if (-not $instanceUrl) {
+			if ($environment.OrganizationId) {
+				throw "Dataverse URL missing for environment '$EnvironmentName'; agent references cannot be inventoried."
+			}
+			return
+		}
+		$parsedUrl = $null
+		if (-not [uri]::TryCreate($instanceUrl, [UriKind]::Absolute, [ref]$parsedUrl) -or
+			$parsedUrl.Scheme -ne 'https' -or $parsedUrl.UserInfo -or
+			$parsedUrl.AbsolutePath.Trim('/') -or $parsedUrl.Query -or $parsedUrl.Fragment) {
+			throw "Invalid Dataverse URL for environment '$EnvironmentName'."
+		}
+		$instanceUrl = $parsedUrl.GetLeftPart([UriPartial]::Authority)
+		$powerAppsToken = Get-JwtToken -Audience 'https://service.powerapps.com/'
+		$tokenParts = @($powerAppsToken -split '\.')
+		if ($tokenParts.Count -ne 3 -or [string]::IsNullOrWhiteSpace($tokenParts[1])) {
+			throw 'The Power Apps session did not return a valid tenant token.'
+		}
+		$payload = $tokenParts[1].Replace('-', '+').Replace('_', '/')
+		$payload = $payload.PadRight($payload.Length + (4 - $payload.Length % 4) % 4, '=')
+		$tenantId = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json).tid
+		$azContext = Get-AzContext -ErrorAction Stop
+		if (-not $tenantId -or -not $azContext -or $azContext.Account.Type -ne 'User' -or $azContext.Tenant.Id -ne $tenantId) {
+			throw "Run Connect-AzAccount -Tenant '$tenantId' -SkipContextPopulation with an administrator in the Power Apps tenant before exporting."
+		}
+
+		function Invoke-AgentDataverseGet([string]$RelativeUri) {
+			$tokenResult = Get-AzAccessToken -ResourceUrl "$instanceUrl/" -TenantId $tenantId -DefaultProfile $azContext -ErrorAction Stop
+			$token = if ($tokenResult.Token -is [securestring]) {
+				[System.Net.NetworkCredential]::new('', $tokenResult.Token).Password
+			}
+			else { $tokenResult.Token }
+			if ([string]::IsNullOrWhiteSpace($token)) { throw 'Dataverse authentication did not return a token.' }
+			Invoke-RestMethod -Method Get -Uri "$instanceUrl/api/data/v9.2/$RelativeUri" -Headers @{
+				Authorization = "Bearer $token"
+				Accept = 'application/json'
+				'OData-MaxVersion' = '4.0'
+				'OData-Version' = '4.0'
+				Prefer = 'odata.include-annotations="Microsoft.Dynamics.CRM.fetchxmlpagingcookie,Microsoft.Dynamics.CRM.morerecords"'
+			} -ErrorAction Stop
+		}
+
+		$organization = Invoke-AgentDataverseGet 'WhoAmI'
+		if (-not $environment.OrganizationId -or [string]$organization.OrganizationId -ne [string]$environment.OrganizationId) {
+			throw "Dataverse organization mismatch for environment '$EnvironmentName'; no agent records were queried."
+		}
+
+		[xml]$fetch = @'
+<fetch count="5000" page="1">
+  <entity name="botcomponent_connectionreference">
+    <attribute name="botcomponent_connectionreferenceid" />
+    <order attribute="botcomponent_connectionreferenceid" />
+    <filter><condition attribute="componentstate" operator="in"><value>0</value><value>1</value></condition></filter>
+    <link-entity name="botcomponent" from="botcomponentid" to="botcomponentid">
+      <filter><condition attribute="componentstate" operator="in"><value>0</value><value>1</value></condition></filter>
+      <link-entity name="bot" from="botid" to="parentbotid" alias="agent">
+        <attribute name="botid" />
+        <attribute name="name" />
+        <filter><condition attribute="componentstate" operator="in"><value>0</value><value>1</value></condition></filter>
+      </link-entity>
+    </link-entity>
+    <link-entity name="connectionreference" from="connectionreferenceid" to="connectionreferenceid" alias="reference">
+      <attribute name="connectionreferenceid" />
+      <attribute name="connectionreferencelogicalname" />
+      <attribute name="connectionid" />
+      <attribute name="connectorid" />
+      <filter><condition attribute="componentstate" operator="in"><value>0</value><value>1</value></condition></filter>
+    </link-entity>
+  </entity>
+</fetch>
+'@
+		$seenReferences = @{}
+		$page = 1
+		do {
+			$result = Invoke-AgentDataverseGet ('botcomponent_connectionreferenceset?fetchXml=' + [uri]::EscapeDataString($fetch.OuterXml))
+			if ($null -eq $result -or $result.value -isnot [array] -or
+				($null -ne $result.'@Microsoft.Dynamics.CRM.morerecords' -and
+					$result.'@Microsoft.Dynamics.CRM.morerecords' -isnot [bool])) {
+				throw 'The agent reference query did not return a collection with paging metadata.'
+			}
+			foreach ($record in $result.value) {
+				if (-not $record.'agent.botid' -or -not $record.'reference.connectionreferenceid') {
+					throw 'An agent connection reference is missing its agent or reference ID.'
+				}
+				$key = "$($record.'agent.botid')|$($record.'reference.connectionreferenceid')|$($record.'reference.connectorid')|$($record.'reference.connectionid')"
+				if (-not $seenReferences.ContainsKey($key)) {
+					$seenReferences[$key] = $true
+					$record
+				}
+			}
+			if ($result.'@Microsoft.Dynamics.CRM.morerecords') {
+				$cookieXml = $result.'@Microsoft.Dynamics.CRM.fetchxmlpagingcookie'
+				if (-not $cookieXml) { throw 'Dataverse returned more agent references without a paging cookie.' }
+				$cookie = ([xml]$cookieXml).DocumentElement.GetAttribute('pagingcookie')
+				if (-not $cookie) { throw 'Dataverse returned an empty agent-reference paging cookie.' }
+				$fetch.DocumentElement.SetAttribute('paging-cookie', [uri]::UnescapeDataString([uri]::UnescapeDataString($cookie)))
+				$fetch.DocumentElement.SetAttribute('page', [string](++$page))
+			}
+		} while ($result.'@Microsoft.Dynamics.CRM.morerecords')
+	}
+
+	function Get-ConnectionSharing($Connection) {
+		$key = "$($Connection.ConnectorName)|$($Connection.ConnectionName)"
+		if (-not $connectionRoleAssignmentsByName.ContainsKey($key)) {
+			$connectionRoleAssignmentsByName[$key] = @(
+				Get-AdminPowerAppConnectionRoleAssignment `
+					-EnvironmentName $EnvironmentName `
+					-ConnectorName $Connection.ConnectorName `
+					-ConnectionName $Connection.ConnectionName `
+					-ErrorAction Stop
+			)
+		}
+		$connectionRoleAssignmentsByName[$key]
+	}
+
 	$environment = Get-AdminPowerAppEnvironment -EnvironmentName $EnvironmentName -ErrorAction Stop
 	if ($null -eq $environment) {
 		throw "Environment '$EnvironmentName' was not found."
 	}
+	$agentReferences = @(Get-AgentConnectionReference)
 	$environmentDisplayName = $environment.DisplayName
 	$invalidFileNameCharacters = [System.IO.Path]::GetInvalidFileNameChars()
 	$invalidCharacterPattern = '[{0}]' -f [regex]::Escape((-join $invalidFileNameCharacters))
@@ -58,9 +187,11 @@ function Export-PowerPlatformFlowAndConnectorInventory {
 
 	$connections = @(Get-AdminPowerAppConnection -EnvironmentName $EnvironmentName -ErrorAction Stop)
 	$connectionsByName = @{}
+	$connectionsByConnectorAndName = @{}
 	$connectionRoleAssignmentsByName = @{}
 	foreach ($connection in $connections) {
 		$connectionsByName[$connection.ConnectionName] = $connection
+		$connectionsByConnectorAndName["$($connection.ConnectorName)|$($connection.ConnectionName)"] = $connection
 	}
 
 	$flows = if ($FlowName) {
@@ -203,17 +334,8 @@ function Export-PowerPlatformFlowAndConnectorInventory {
 			$connectionFound = -not [string]::IsNullOrWhiteSpace($reference.connectionName) -and
 				$connectionsByName.ContainsKey($reference.connectionName)
 			$connection = if ($connectionFound) { $connectionsByName[$reference.connectionName] } else { $null }
-			if ($connectionFound -and -not $connectionRoleAssignmentsByName.ContainsKey($reference.connectionName)) {
-				$connectionRoleAssignmentsByName[$reference.connectionName] = @(
-					Get-AdminPowerAppConnectionRoleAssignment `
-						-EnvironmentName $EnvironmentName `
-						-ConnectorName $connection.ConnectorName `
-						-ConnectionName $connection.ConnectionName `
-						-ErrorAction Stop
-				)
-			}
 			$connectionAssignments = if ($connectionFound) {
-				@($connectionRoleAssignmentsByName[$reference.connectionName])
+				@(Get-ConnectionSharing $connection)
 			}
 			else {
 				@()
@@ -307,17 +429,8 @@ function Export-PowerPlatformFlowAndConnectorInventory {
 				$connectionFound = -not [string]::IsNullOrWhiteSpace($connectionName) -and
 					$connectionsByName.ContainsKey($connectionName)
 				$connection = if ($connectionFound) { $connectionsByName[$connectionName] } else { $null }
-				if ($connectionFound -and -not $connectionRoleAssignmentsByName.ContainsKey($connectionName)) {
-					$connectionRoleAssignmentsByName[$connectionName] = @(
-						Get-AdminPowerAppConnectionRoleAssignment `
-							-EnvironmentName $EnvironmentName `
-							-ConnectorName $connection.ConnectorName `
-							-ConnectionName $connection.ConnectionName `
-							-ErrorAction Stop
-					)
-				}
 				$connectionAssignments = if ($connectionFound) {
-					@($connectionRoleAssignmentsByName[$connectionName])
+					@(Get-ConnectionSharing $connection)
 				}
 				else {
 					@()
@@ -377,6 +490,76 @@ function Export-PowerPlatformFlowAndConnectorInventory {
 		}
 	}
 
+	foreach ($reference in $agentReferences) {
+		$agentId = [string]$reference.'agent.botid'
+		$agentName = [string]$reference.'agent.name'
+		$referenceKey = [string]$reference.'reference.connectionreferencelogicalname'
+		if (-not $referenceKey) { $referenceKey = [string]$reference.'reference.connectionreferenceid' }
+		$connectorId = [string]$reference.'reference.connectorid'
+		$connectorName = ($connectorId.TrimEnd('/') -split '/')[-1]
+		$connectionName = (([string]$reference.'reference.connectionid').TrimEnd('/') -split '/')[-1]
+		$isCustomConnector = $customConnectorsByName.ContainsKey($connectorName)
+		$customConnector = if ($isCustomConnector) { $customConnectorsByName[$connectorName] } else { $null }
+		$connectorAssignments = if ($isCustomConnector) { @($connectorRoleAssignmentsByName[$connectorName]) } else { @() }
+		$connection = if ($connectorName -and $connectionName) {
+			$connectionsByConnectorAndName["$connectorName|$connectionName"]
+		}
+		else { $null }
+		$connectionFound = $null -ne $connection
+		$connectionAssignments = if ($connectionFound) { @(Get-ConnectionSharing $connection) } else { @() }
+		$connectionStatus = @($connection.Statuses | ForEach-Object { $_.status }) -join '; '
+
+		$referenceRows += [pscustomobject]@{
+			EnvironmentName               = $EnvironmentName
+			ResourceType                  = 'Agent'
+			ResourceName                  = $agentId
+			ResourceDisplayName           = $agentName
+			FlowName                      = $null
+			FlowDisplayName               = $null
+			ReferenceKey                  = $referenceKey
+			RuntimeSource                 = $null
+			ConnectionName                = $connectionName
+			ConnectionFound               = $connectionFound
+			ConnectionStatus              = $connectionStatus
+			ConnectionOwnerObjectId       = $connection.CreatedBy.id
+			ConnectionRoleAssignmentCount = $connectionAssignments.Count
+			ConnectionAssignedRoles       = @($connectionAssignments.RoleType | Sort-Object -Unique) -join '; '
+			ConnectionAssignedPrincipalObjectIds = @($connectionAssignments.PrincipalObjectId | Sort-Object -Unique) -join '; '
+			ConnectionAssignedPrincipalTypes = @($connectionAssignments.PrincipalType | Sort-Object -Unique) -join '; '
+			ConnectorName                 = $connectorName
+			ConnectorDisplayName          = $customConnector.DisplayName
+			ConnectorId                   = $connectorId
+			ConnectorTier                 = $customConnector.Internal.tier
+			IsCustomConnector             = $isCustomConnector
+			CustomConnectorFound          = $isCustomConnector
+			ConnectorRoleAssignmentCount  = $connectorAssignments.Count
+		}
+
+		$agentIssue = if (-not $connectorName) {
+			'has no connector ID.'
+		}
+		elseif (-not $connectionName) {
+			'has no saved connection binding; a specific connection cannot be resolved.'
+		}
+		elseif (-not $connectionFound) {
+			"references missing connection '$connectionName' for connector '$connectorName'."
+		}
+		elseif ('Connected' -notin @($connection.Statuses | ForEach-Object { $_.status })) {
+			"connection is not Connected. Status: $connectionStatus"
+		}
+		if ($agentIssue) {
+			$issues += [pscustomobject]@{
+				Severity = if (-not $connectionName -and $connectorName) { 'Warning' } else { 'Error' }
+				EnvironmentName = $EnvironmentName
+				FlowName = $null
+				FlowDisplayName = $null
+				ReferenceKey = $referenceKey
+				ConnectorName = $connectorName
+				Issue = "Agent '$agentName' ($agentId) reference '$referenceKey' $agentIssue"
+			}
+		}
+	}
+
 	Export-InventoryCsv -Rows $flowRows -Columns @(
 		'EnvironmentName', 'FlowName', 'DisplayName', 'Enabled', 'State', 'SuspensionReason',
 		'IsManaged', 'ComponentState', 'CreatedTime', 'LastModifiedTime', 'CreatorObjectId',
@@ -410,6 +593,7 @@ function Export-PowerPlatformFlowAndConnectorInventory {
 		OutputDirectory          = $environmentOutputDirectory
 		FlowCount                = $flowRows.Count
 		PowerAppCount            = $apps.Count
+		AgentConnectionReferenceCount = $agentReferences.Count
 		CustomConnectorCount     = $connectorRows.Count
 		ConnectionReferenceCount = $referenceRows.Count
 		IssueCount               = $issues.Count

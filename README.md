@@ -1252,14 +1252,18 @@ Retrieves a comprehensive list of all Copilot agents and their components from a
 
 ### [Export-PowerPlatformFlowAndConnectorInventory.ps1](Power-Platform/Export-PowerPlatformFlowAndConnectorInventory.ps1)
 
-Exports troubleshooting inventory for flows, custom connectors, and the connections referenced by flows and Power Apps in one environment. The environment-specific output folder contains `flows.csv`, `custom-connectors.csv`, `connection-references.csv`, and `issues.csv`.
+Exports troubleshooting inventory for flows, custom connectors, and the connections referenced by flows, Power Apps, and Copilot Studio agents in one environment. The environment-specific output folder contains `flows.csv`, `custom-connectors.csv`, `connection-references.csv`, and `issues.csv`.
 
-The reports include role assignments for flows, custom connectors, and referenced connections. Connection sharing records include assigned roles plus principal object IDs and types, including user or group assignments returned by Power Platform. Power App sharing assignments are not collected. Requires the `Microsoft.PowerApps.Administration.PowerShell` module and an authenticated administrator session.
+The reports include role assignments for flows, custom connectors, and referenced connections. Connection sharing records include assigned roles plus principal object IDs and types, including user or group assignments returned by Power Platform. Agent references appear with `ResourceType = Agent`, the agent ID/name, and the saved connection-reference binding. Repeated references from components of the same agent are deduplicated. Unbound, missing, or disconnected agent connections are recorded in `issues.csv`. These are saved references, not execution telemetry. Power App and agent sharing assignments are not collected.
+
+Requires `Microsoft.PowerApps.Administration.PowerShell`, `Az.Accounts`, and an authenticated Power Apps administrator session. For environments with Dataverse, authenticate an administrator in the same tenant using `Connect-AzAccount`; agent queries require organization-wide Dataverse read access to agents, components, and connection references. Authentication or Dataverse query failures stop the export before CSV files are written. Agent queries use published/unpublished component states and exclude deleted components. The summary includes `AgentConnectionReferenceCount`; `ConnectionReferenceCount` includes all resource types. `-FlowName` limits only flows; Power App and agent references remain environment-wide.
 
 #### Export-PowerPlatformFlowAndConnectorInventory.ps1 Example
 
 ```PowerShell
-# Load the function and export one environment
+# Authenticate administrators and export one environment
+Add-PowerAppsAccount -Endpoint prod -UseSystemBrowser $true
+Connect-AzAccount -Tenant 'customer-tenant-id' -SkipContextPopulation
 . .\Power-Platform\Export-PowerPlatformFlowAndConnectorInventory.ps1
 Export-PowerPlatformFlowAndConnectorInventory `
     -EnvironmentName "00000000-0000-0000-0000-000000000000" `
