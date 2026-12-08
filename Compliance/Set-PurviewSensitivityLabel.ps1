@@ -14,6 +14,10 @@ function Set-PurviewSensitivityLabel {
         Accepts a sensitivity label GUID (-LabelId).
 
         Requires the Microsoft Purview Information Protection client installed on the machine.
+        If the engine is not initialized, prompts for Purview authentication and retries once.
+        Sign in with an account that has a published sensitivity label policy.
+        Reads status per file so access failures identify the affected path. All status checks
+        must succeed before any labels are applied.
 
     .PARAMETER FolderPath
         Root folder containing files to label.
@@ -66,9 +70,60 @@ function Set-PurviewSensitivityLabel {
         [switch]$NoRecurse,
 
         [Parameter(Mandatory = $false)]
-        [switch]$PassThru,
+        [switch]$PassThru
 
     )
+
+    if (-not (Test-Path -LiteralPath $FolderPath -PathType Container)) {
+        throw "FolderPath does not exist or is not a folder: $FolderPath"
+    }
+    if (-not $LabelId) {
+        throw "-LabelId must be provided."
+    }
+
+    $readFileStatus = {
+        param([string]$Path, [switch]$NoRecurse)
+
+        try {
+            $files = @(Get-ChildItem -LiteralPath $Path -File -Recurse:(!$NoRecurse) -ErrorAction Stop)
+        }
+        catch {
+            throw "Unable to enumerate folder '$Path'. No labels were applied. Error: $($_.Exception.Message)"
+        }
+
+        $statuses = [System.Collections.Generic.List[object]]::new()
+        $authenticationAttempted = $false
+        foreach ($file in $files) {
+            try {
+                try {
+                    $fileStatuses = @(Get-FileStatus -Path $file.FullName -ErrorAction Stop)
+                }
+                catch {
+                    if ($authenticationAttempted -or $_.Exception.Message -notmatch 'Engine is not initialized') {
+                        throw
+                    }
+
+                    $authenticationAttempted = $true
+                    Write-Warning "Purview's engine is not initialized. Sign in with an account that has a published sensitivity label policy."
+                    $null = Set-Authentication -ErrorAction Stop
+                    $fileStatuses = @(Get-FileStatus -Path $file.FullName -ErrorAction Stop)
+                }
+
+                foreach ($status in $fileStatuses) {
+                    $statuses.Add($status)
+                }
+            }
+            catch {
+                $guidance = ''
+                if ($_.Exception.Message -match 'permission denied|access.*denied|failed to open file|being used|locked') {
+                    $guidance = ' For synced files, choose "Always keep on this device" and wait for download. Close apps using the file and verify file access permissions and any encryption rights.'
+                }
+                throw "Unable to read Purview label status for '$($file.FullName)'. No labels were applied.$guidance Error: $($_.Exception.Message)"
+            }
+        }
+
+        $statuses
+    }
 
     # ----------------------------------------------------------
     # PowerShell 7 path: delegate entirely to WinPS5.1 (no remoting)
@@ -87,27 +142,22 @@ function Set-PurviewSensitivityLabel {
         } | ConvertTo-Json | Set-Content -Path $tempJson -Encoding UTF8
 
         $innerScript = @"
+`$ErrorActionPreference = 'Stop'
 `$p = Get-Content -Path '$tempJson' -Raw -Encoding UTF8 | ConvertFrom-Json
 Remove-Item '$tempJson' -ErrorAction SilentlyContinue
+`$readFileStatus = {
+$readFileStatus
+}
 
 `$pipPath = 'C:\Program Files (x86)\Microsoft Purview Information Protection\Powershell\PurviewInformationProtection.dll'
 try   { Import-Module PurviewInformationProtection -ErrorAction Stop }
 catch { Import-Module `$pipPath -ErrorAction Stop }
 
 Write-Host 'Reading label status...' -ForegroundColor Cyan
-`$allStatuses = @(Get-FileStatus -Path `$p.FolderPath -ErrorAction SilentlyContinue)
-if (`$p.NoRecurse) {
-    `$base = (Resolve-Path `$p.FolderPath).Path
-    `$allStatuses = @(`$allStatuses | Where-Object { [IO.Path]::GetDirectoryName(`$_.FileName) -eq `$base })
-}
+`$allStatuses = @(& `$readFileStatus -Path `$p.FolderPath -NoRecurse:`$p.NoRecurse)
 Write-Host "Found `$(`$allStatuses.Count) file(s)."
 
 `$labelId = `$p.LabelId
-
-if (-not `$labelId) {
-    Write-Host 'ERROR: -LabelId must be provided.' -ForegroundColor Red
-    exit 1
-}
 
 `$just    = `$p.JustificationMessage
 `$updated = 0
@@ -143,7 +193,17 @@ Write-Host "  Failed:  `$failed"
 
         $bytes   = [System.Text.Encoding]::Unicode.GetBytes($innerScript)
         $encoded = [Convert]::ToBase64String($bytes)
-        & powershell.exe -NoProfile -EncodedCommand $encoded
+        try {
+            & powershell.exe -NoProfile -EncodedCommand $encoded
+            if ($LASTEXITCODE -ne 0) {
+                throw "Windows PowerShell Purview operation failed (exit code $LASTEXITCODE). See the error above."
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $tempJson) {
+                Remove-Item -LiteralPath $tempJson -ErrorAction Stop
+            }
+        }
         return
     }
 
@@ -159,23 +219,10 @@ Write-Host "  Failed:  `$failed"
         }
     }
 
-    if (-not (Test-Path -Path $FolderPath -PathType Container)) {
-        throw "FolderPath does not exist or is not a folder: $FolderPath"
-    }
-
     Write-Host "Reading label status..." -ForegroundColor Cyan
-    $allStatuses = @(Get-FileStatus -Path $FolderPath -ErrorAction SilentlyContinue)
-
-    if ($NoRecurse) {
-        $base = (Resolve-Path $FolderPath).Path
-        $allStatuses = @($allStatuses | Where-Object { [IO.Path]::GetDirectoryName($_.FileName) -eq $base })
-    }
+    $allStatuses = @(& $readFileStatus -Path $FolderPath -NoRecurse:$NoRecurse)
 
     Write-Host "Found $($allStatuses.Count) file(s)."
-
-    if (-not $LabelId) {
-        throw "-LabelId must be provided."
-    }
 
     $effectiveJust = $JustificationMessage
     $results = [System.Collections.Generic.List[object]]::new()

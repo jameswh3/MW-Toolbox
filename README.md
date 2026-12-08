@@ -508,6 +508,25 @@ New-ContentSearch -SearchName "Q4Search" `
 
 Applies a Microsoft Purview sensitivity label to files in a folder using a label GUID.
 
+Requires the Microsoft Purview Information Protection client. PowerShell 7 delegates
+labeling to Windows PowerShell 5.1. If the client reports that its engine is not
+initialized, the script runs `Set-Authentication` and retries status retrieval once.
+Sign in with a work account that has the required sensitivity label policy published
+to it. Files are enumerated locally and their status is checked individually, so
+status failures identify the affected file. All status checks must succeed before
+any labels are applied; authentication, folder enumeration, or status retrieval
+failures stop the operation instead of reporting an empty folder. `-NoRecurse`
+limits both enumeration and status checks to files directly in the target folder.
+
+For a file-access error in a OneDrive/SharePoint-synced folder, choose **Always keep
+on this device** in File Explorer and wait for downloads to finish. Close apps using
+the affected file, confirm you can open it, and verify file permissions and any
+encryption rights. An acquired access token does not establish access to every file.
+
+If initialization still fails, verify the account and label policy with your
+administrator and try signing in through the client's **Classify and protect** UI
+on a file. See Microsoft's [Set-Authentication documentation](https://learn.microsoft.com/en-us/powershell/module/purviewinformationprotection/set-authentication).
+
 #### Set-PurviewSensitivityLabel.ps1 Example
 
 ```PowerShell
