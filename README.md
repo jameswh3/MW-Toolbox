@@ -370,6 +370,11 @@ Set-AzureSQLServerAccess -ServerName "yoursqlserver" `
 
 Manages the state (start/stop) of Microsoft Fabric capacities in Azure.
 
+Reuses the current Azure account and subscription context. If either is missing,
+prompts for interactive sign-in with `Connect-AzAccount` before querying the
+capacity. If sign-in fails or no subscription is selected, stops with an explicit
+error. This applies to both the start and stop menu options.
+
 #### Set-FabricCapacityState.ps1 Example
 
 ```PowerShell

@@ -110,6 +110,22 @@
         }
 
         try {
+            $context = Get-AzContext -ErrorAction Stop
+            if (-not $context.Account.Id -or -not $context.Subscription.Id) {
+                Write-Host "No Azure account and subscription context is available. Signing in to Azure..."
+                $null = Connect-AzAccount -ErrorAction Stop
+                $context = Get-AzContext -ErrorAction Stop
+            }
+
+            if (-not $context.Account.Id -or -not $context.Subscription.Id) {
+                throw "Azure sign-in did not provide an account and subscription. Run Connect-AzAccount and select a subscription with Set-AzContext -SubscriptionId <subscription-id>."
+            }
+        }
+        catch {
+            throw "Unable to authenticate to Azure: $($_.Exception.Message)"
+        }
+
+        try {
             $currentCapacity = Get-AzFabricCapacity -CapacityName $FabricName -ResourceGroupName $ResourceGroupName -ErrorAction Stop
             $currentState = $currentCapacity.State
         }
