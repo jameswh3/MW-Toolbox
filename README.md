@@ -1266,6 +1266,49 @@ Export-PowerPlatformFlowAndConnectorInventory `
     -OutputDirectory "C:\temp"
 ```
 
+### [Export-PowerPlatformCustomAndHttpConnections.ps1](Power-Platform/Export-PowerPlatformCustomAndHttpConnections.ps1)
+
+Exports **configured custom and HTTP connector connections** across all environments returned for the signed-in administrator. Uses `Get-AdminPowerAppEnvironment`, `Get-AdminPowerAppConnector`, and `Get-AdminPowerAppConnection` for the inventory, plus read-only Power Platform API and Dataverse REST queries to check saved connection references. Produces one CSV row per matching connection, including disconnected/error connections.
+
+Omit `-EnvironmentName` to process all accessible environments, or pass an array of environment IDs to limit the export. Use the exact `EnvironmentName` values returned by `Get-AdminPowerAppEnvironment`, not display names. Unknown or inaccessible IDs stop the export before any connector/connection queries or CSV writes.
+
+Custom connectors are identified from the environment's admin connector inventory. HTTP connections are identified by the `shared_http*` and `shared_webcontents*` connector families, including HTTP with Microsoft Entra ID. Available custom connectors without configured connections are not included.
+
+Admin metadata includes environment ID/name/type; connector and connection IDs; connection display name/status/creation/modification timestamps and creator identity; and available custom-connector display name, description, ALM mode, creator/timestamps, backend service origin, and OAuth identity provider/client ID/resource/scopes. Unavailable metadata remains blank, including custom-connector-only details on HTTP rows. Creator identity is not a current ownership/sharing report.
+
+`DefinitionReferenceStatus` reports `Referenced`, `NoReferenceFound`, or `Unknown` across cloud flows (including disabled flows), apps, and Copilot Studio agent connection-reference metadata. Solution bindings and saved canvas-app connection references are read from Dataverse; unpublished app metadata is also checked when returned by the Power Apps API. `ReferenceCheckNotes` explains incomplete checks or dynamic/unresolved bindings. A connection reference existing in a solution alone does not count as usage: it must be referenced by workload metadata. Flow/app/agent identities are not exported.
+
+**Scope:** references are evidence of saved configuration, not execution or recent activity. `NoReferenceFound` means none were found in the metadata checked, not that deleting the connection is safe. Unreadable workload metadata or unresolved bindings produce `Unknown` unless a definite reference was found elsewhere. Only configured connections are exported: built-in HTTP steps and service-specific HTTP operations (such as SharePoint's HTTP request action) have no distinct connection record and are not included. It is not a DLP or licensing evaluation.
+
+Requires `Microsoft.PowerApps.Administration.PowerShell` and `Az.Accounts` with **PowerShell 5.1 or later**. Authentication uses `Add-PowerAppsAccount -UseSystemBrowser $true` for Power Apps/Power Automate and an existing administrator session established with `Connect-AzAccount` for Dataverse. `Get-AzAccessToken` obtains Dataverse tokens. The Az session must be a user in the same tenant as the Power Apps session; the Dataverse organization ID is verified before querying workload records.
+
+Use an administrator with tenant-wide environment visibility and organization-wide Dataverse read/customization privileges for solution connection references, canvas apps, and agent component dependencies. Power Platform administrator access alone does not guarantee Dataverse data access. Visibility also remains subject to the cmdlets' custom/solution-aware connector limitations. Connection-inventory or authentication errors and tenant/organization mismatches stop the export before writing. Reference-query failures emit warnings and are reflected in the CSV rather than being treated as unused connections. Empty results produce a header-only CSV; no environments also produces a warning.
+
+To reuse a session you authenticated separately with `Add-PowerAppsAccount`, pass `-SkipLogin`. Dataverse queries always use the existing Az administrator context. If it is absent or belongs to a different tenant, the export stops with instructions to run `Connect-AzAccount`. Dataverse tokens are requested only for environments with matching connections and a Dataverse URL.
+
+The Power Apps module can request an additional Microsoft Entra sign-in when accessing another service, such as Power Automate, for the first time in a session. Complete any such prompts to allow the export to continue.
+
+Credentials, tokens, client secrets, and raw connection parameters are not exported. Backend service URLs are reduced to scheme/host/port to exclude credentials, paths, and query strings. Treat the CSV as administrative data.
+
+Microsoft references: [Get-AzAccessToken](https://learn.microsoft.com/powershell/module/az.accounts/get-azaccesstoken), [Dataverse connection references](https://learn.microsoft.com/power-apps/developer/data-platform/reference/entities/connectionreference), [canvas-app metadata](https://learn.microsoft.com/power-apps/developer/data-platform/reference/entities/canvasapp), and [agent component connection-reference relationships](https://learn.microsoft.com/power-apps/developer/data-platform/webapi/reference/botcomponent_connectionreference).
+
+#### Export-PowerPlatformCustomAndHttpConnections.ps1 Example
+
+```PowerShell
+# Install once if needed:
+# Install-Module Microsoft.PowerApps.Administration.PowerShell -Scope CurrentUser
+# Install-Module Az.Accounts -Scope CurrentUser
+# Authenticate an administrator in the customer tenant:
+Connect-AzAccount -Tenant 'customer-tenant-id' -SkipContextPopulation
+. .\Power-Platform\Export-PowerPlatformCustomAndHttpConnections.ps1
+Export-PowerPlatformCustomAndHttpConnections -OutputFile 'C:\temp\PowerPlatformConnectors.csv' -Verbose
+
+# Or select specific environments:
+Export-PowerPlatformCustomAndHttpConnections `
+    -EnvironmentName 'environment-id-1', 'environment-id-2' `
+    -OutputFile 'C:\temp\SelectedEnvironments.csv'
+```
+
 ### [Get-PowerAppsAndConnections.ps1](Power-Platform/Get-PowerAppsAndConnections.ps1)
 
 Retrieves all Power Apps and their connections within the tenant.
