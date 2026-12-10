@@ -574,6 +574,8 @@ Get-CopilotCreationAuditLogItems -StartDate $startDate -EndDate $endDate `
 Retrieves `CopilotInteraction` events through Graph, including agent, plugin,
 message-count, and accessed-resource details. Dot-source the function before
 calling it; `-Append` retains the existing CSV upgrade/append behavior.
+Supports Windows PowerShell 5.1 and PowerShell 7 with the
+`Microsoft.Graph.Authentication` module installed.
 
 #### Get-CopilotInteractionAuditLogItems.ps1 Example
 

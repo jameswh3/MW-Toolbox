@@ -145,9 +145,13 @@ function Get-CopilotInteractionAuditLogItems {
                   $accessedResources=@()
                   $resources = @($auditData.CopilotEventData.AccessedResources)
                   foreach ($accessedResource in $resources) {
-                        $accessedResources+=($accessedResource.Type) ? $accessedResource.Type : $accessedResource.SiteUrl
+                        if ($accessedResource.Type) {
+                              $accessedResources += $accessedResource.Type
+                        } else {
+                              $accessedResources += $accessedResource.SiteUrl
+                        }
 
-                        $actionKey = ($accessedResource.Action) ? $accessedResource.Action : "No Action Defined"
+                        $actionKey = if ($accessedResource.Action) { $accessedResource.Action } else { "No Action Defined" }
                         if ($accessedResourceActionCounts.ContainsKey($actionKey)) {
                               $accessedResourceActionCounts[$actionKey]++
                         } else {
@@ -166,7 +170,7 @@ function Get-CopilotInteractionAuditLogItems {
                         # Iterate through the array and count occurrences of each string
                         foreach ($item in $accessedResources) {
                               #write-host "For $($copilotDatum.EventId), Item: $item"
-                              $key=($item) ? $item : "No Type Defined"
+                              $key = if ($item) { $item } else { "No Type Defined" }
                               if ($accessedResourcesCounts.ContainsKey($key)) {
                                     $accessedResourcesCounts[$key]++
                               } else {
